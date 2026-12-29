@@ -24,14 +24,21 @@ Every value has exactly **one** valid encoding, so the round-trip is a
 genuine identity:
 
 ```
-encode : der -> string      (* total on representable values *)
+encode : der -> string      (* raises Asn1 on unrepresentable values *)
 decode : string -> der      (* strict: rejects anything non-canonical *)
 ```
 
 `decode` is deliberately picky — it rejects indefinite lengths, non-minimal
 lengths, non-minimal `INTEGER`/`OID` encodings, primitive types carrying the
-constructed bit, high-tag-number form, and trailing bytes — so
-`decode (encode x) = x` and `encode (decode b) = b` both hold.
+constructed bit, high-tag-number form, nonzero `BIT STRING` padding, `SET`
+elements out of order, characters outside the `PrintableString` alphabet,
+malformed UTF-8, and trailing bytes — so `encode (decode b) = b` always holds,
+and `decode (encode x) = x` holds whenever every `Set` in `x` is in DER order.
+Build sets with `setOf` (`SET OF`, sorted by encoding) or `setByTag` (`SET`,
+sorted by tag) to get that order.
+
+`OBJECT IDENTIFIER` subidentifiers are limited to 2^31-1 on every compiler;
+larger ones raise `Asn1`.
 
 ## API
 
@@ -42,6 +49,8 @@ structure Asn1 : sig
     | Int of BigInt.int          (* arbitrary precision *)
     | Bytes of string            (* OCTET STRING *)
     | BitString of string        (* whole-octet bit string, 0 unused bits *)
+    | BitStringPartial of {unused : int, bytes : string}
+                                 (* 1..7 unused (zero) bits in the last octet *)
     | Null
     | Oid of int list            (* >= 2 arcs *)
     | Utf8 of string             (* UTF8String *)
@@ -53,6 +62,8 @@ structure Asn1 : sig
   exception Asn1 of string
 
   val encode    : der -> string
+  val setOf     : der list -> der        (* Set in SET OF order (by encoding) *)
+  val setByTag  : der list -> der        (* Set in SET order (by tag) *)
   val decode    : string -> der          (* raises Asn1 on malformed input *)
   val decodeOpt : string -> der option   (* NONE instead of raising *)
 end
@@ -147,19 +158,20 @@ examples/
   sources.mlb
 test/
   harness.sml           shared assertion harness
-  test_asn1.sml         reference vectors + round-trips (91 checks)
+  test_asn1.sml         reference vectors + round-trips (165 checks)
   entry.sml / main.sml
 ```
 
 ## Tests
 
-91 deterministic checks: the reference DER vectors above, minimal two's
+165 deterministic checks: the reference DER vectors above, minimal two's
 complement `INTEGER` (including negatives and values past 64 / 128 / 200
 bits), `OBJECT IDENTIFIER` arc combination and base-128 subidentifiers,
 `OCTET`/`UTF8`/`PrintableString`/`BIT STRING`, nested `SEQUENCE`/`SET`/context
 tags, short- and long-form lengths (200- and 300-byte contents), full
 `decode (encode x) = x` round-trips, and a battery of malformed inputs that
-`decode` must reject. Run `make all-tests` to verify identical output under
+`decode` must reject (oversized lengths and OID arcs, bad `BIT STRING` padding,
+unsorted `SET`s, ill-formed strings). Run `make all-tests` to verify identical output under
 both compilers.
 
 ## License
