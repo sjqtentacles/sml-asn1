@@ -36,6 +36,7 @@ struct
     | (Int x, Int y) => B.compare (x, y) = EQUAL
     | (Bytes x, Bytes y) => x = y
     | (BitString x, BitString y) => x = y
+    | (BitStringPartial x, BitStringPartial y) => x = y
     | (Null, Null) => true
     | (Oid x, Oid y) => x = y
     | (Utf8 x, Utf8 y) => x = y
@@ -154,9 +155,9 @@ struct
                   ^ "06 09 2A 86 48 86 F7 0D 01 01 0B 04 02 78 79", mixed)
       val () = checkRoundTrip "seq mixed" mixed
       val () = checkEnc "empty seq" ("30 00", Seq [])
-      val () = checkRoundTrip "set" (Set [Int (B.fromInt 1), Bool false])
+      val () = checkRoundTrip "set" (Set [Bool false, Int (B.fromInt 1)])
       val () = checkRoundTrip "nested"
-                 (Seq [Seq [Int (B.fromInt 7), Set [Null, Bool true]],
+                 (Seq [Seq [Int (B.fromInt 7), Set [Bool true, Null]],
                        Context (0, Utf8 "ctx")])
       val () = checkEnc "context [0] explicit" ("A0 02 05 00", Context (0, Null))
       val () = checkRoundTrip "context" (Context (3, Int (B.fromInt 42)))
@@ -214,11 +215,118 @@ struct
                  (true, isSome (decodeOpt (encode Null)))
     in () end
 
+  (* These name the exception, so an escaping Overflow fails the check. *)
+  fun outcome f = (ignore (f ()); "ok") handle Asn1 _ => "Asn1" | Overflow => "Overflow" | _ => "other"
+  fun fromHex s =
+    String.implode (List.map (fn t => Char.chr (valOf (StringCvt.scanString (Int.scan StringCvt.HEX) t)))
+                             (String.tokens Char.isSpace s))
+  fun accepts (name, hex) =
+    Harness.checkString name (hex, toHex (encode (decode (fromHex hex)))
+                                   handle Asn1 m => "Asn1 " ^ m | _ => "other exception")
+  fun rejects (name, hex) =
+    Harness.checkString name ("Asn1", outcome (fn () => decode (fromHex hex)))
+  fun unencodable (name, v) =
+    Harness.checkString name ("Asn1", outcome (fn () => encode v))
+
+  fun bounds () =
+    let
+      val () = Harness.section "lengths and OID arcs beyond the host int"
+      val () = List.app rejects
+        [ ("length 2^31", "04 84 80 00 00 00")
+        , ("length 2^31-1", "04 84 7F FF FF FF")
+        , ("length 2^62", "04 88 40 00 00 00 00 00 00 00")
+        , ("length one past the input", "04 81 80")
+        , ("OID subidentifier 2^31", "06 06 2A 88 80 80 80 00")
+        , ("first OID subidentifier 2^31", "06 05 88 80 80 80 00")
+        , ("OID subidentifier 2^64", "06 0B 2A 82 80 80 80 80 80 80 80 80 00") ]
+      val () = accepts ("OID subidentifier 2^31-1", "06 06 2A 87 FF FF FF 7F")
+      val () = accepts ("first OID subidentifier 2^31-1", "06 05 87 FF FF FF 7F")
+      val () = checkEnc "2.2147483567" ("06 05 87 FF FF FF 7F", Oid [2, 2147483567])
+      val () = unencodable ("2.2147483568", Oid [2, 2147483568])
+      val () = unencodable ("2.2147483647", Oid [2, 2147483647])
+      val () = checkEnc "1.2.2147483647" ("06 06 2A 87 FF FF FF 7F", Oid [1, 2, 2147483647])
+    in () end
+
+  fun partialBits () =
+    let
+      val () = Harness.section "BIT STRING with unused bits (X.690 8.6.2, 11.2.1)"
+      val () = accepts ("7 unused bits", "03 02 07 80")
+      val () = accepts ("4 unused bits", "03 03 04 FF F0")
+      val () = accepts ("empty", "03 01 00")
+      val () = Harness.checkBool "decodes to BitStringPartial"
+                 (true, derEq (decode (fromHex "03 02 05 A0"),
+                               BitStringPartial {unused = 5, bytes = "\160"}))
+      val () = checkRoundTrip "partial" (BitStringPartial {unused = 1, bytes = "\001\254"})
+      val () = List.app rejects
+        [ ("nonzero padding bit", "03 02 01 FF")
+        , ("nonzero padding, 7 unused", "03 02 07 C0")
+        , ("unused bits in an empty string", "03 01 05")
+        , ("8 unused bits", "03 02 08 00") ]
+      val () = List.app unencodable
+        [ ("encode 0 unused", BitStringPartial {unused = 0, bytes = "\000"})
+        , ("encode 8 unused", BitStringPartial {unused = 8, bytes = "\000"})
+        , ("encode unused in empty", BitStringPartial {unused = 1, bytes = ""})
+        , ("encode nonzero padding", BitStringPartial {unused = 1, bytes = "\001"}) ]
+    in () end
+
+  fun setOrder () =
+    let
+      val () = Harness.section "SET element order (X.690 10.3, 11.6)"
+      val i1 = Int (B.fromInt 1) and i2 = Int (B.fromInt 2)
+      val () = rejects ("SET { 2, 1 }", "31 06 02 01 02 02 01 01")
+      val () = accepts ("SET { 1, 2 }", "31 06 02 01 01 02 01 02")
+      val () = accepts ("SET OF with equal elements", "31 06 02 01 01 02 01 01")
+      val () = rejects ("INTEGER before BOOLEAN", "31 06 02 01 01 01 01 00")
+      (* SEQUENCE is tag 16 (octet 30), PrintableString tag 19 (octet 13) *)
+      val () = accepts ("ascending by tag", "31 05 30 00 13 01 41")
+      val () = accepts ("ascending by encoding", "31 05 13 01 41 30 00")
+      (* by tag only in the first pair, by encoding only in the second *)
+      val () = rejects ("neither order throughout", "31 0A 30 00 13 01 41 13 01 40 05 00")
+      val () = rejects ("unsorted SET inside a SEQUENCE", "30 08 31 06 02 01 02 02 01 01")
+      val () = checkEnc "setOf sorts by encoding"
+                 ("31 09 02 01 01 02 01 02 02 01 02", setOf [i2, i1, i2])
+      val () = checkEnc "setByTag sorts by tag"
+                 ("31 08 02 01 01 30 00 13 01 41", setByTag [PrintableString "A", Seq [], i1])
+      val () = checkRoundTrip "setOf" (setOf [Utf8 "b", Utf8 "a", i1])
+      val () = checkRoundTrip "setByTag"
+                 (setByTag [Context (0, Null), PrintableString "A", Seq [], Bool true])
+    in () end
+
+  fun stringContents () =
+    let
+      val () = Harness.section "PrintableString alphabet and UTF-8 well-formedness"
+      val allowed = "AZaz09 '()+,-./:=?"
+      val () = checkRoundTrip "whole PrintableString alphabet" (PrintableString allowed)
+      val () = List.app (fn c => unencodable ("PrintableString " ^ str c, PrintableString (str c)))
+                 [#"@", #"*", #"&", #"_", #"!", #"\""]
+      val () = rejects ("PrintableString a@b", "13 03 61 40 62")
+      val () = rejects ("PrintableString NUL", "13 01 00")
+      val () = List.app accepts
+        [ ("U+0080", "0C 02 C2 80"), ("U+07FF", "0C 02 DF BF")
+        , ("U+0800", "0C 03 E0 A0 80"), ("U+D7FF", "0C 03 ED 9F BF")
+        , ("U+E000", "0C 03 EE 80 80"), ("U+FFFF", "0C 03 EF BF BF")
+        , ("U+10000", "0C 04 F0 90 80 80"), ("U+10FFFF", "0C 04 F4 8F BF BF")
+        , ("mixed widths", "0C 0A 41 C3 A9 E2 82 AC F0 9F 98 80") ]
+      val () = List.app rejects
+        [ ("byte FF", "0C 01 FF"), ("lone continuation byte", "0C 01 80")
+        , ("overlong 2-byte NUL", "0C 02 C0 80"), ("overlong 2-byte 7F", "0C 02 C1 BF")
+        , ("overlong 3-byte", "0C 03 E0 9F BF"), ("overlong 4-byte", "0C 04 F0 8F BF BF")
+        , ("surrogate U+D800", "0C 03 ED A0 80"), ("U+110000", "0C 04 F4 90 80 80")
+        , ("lead byte F5", "0C 04 F5 80 80 80"), ("truncated 2-byte", "0C 01 C3")
+        , ("truncated 3-byte", "0C 02 E2 82"), ("truncated 4-byte", "0C 03 F0 9F 98")
+        , ("bad last byte", "0C 03 E2 82 41") ]
+      val () = unencodable ("encode malformed UTF-8", Utf8 "\255")
+    in () end
+
   fun run () =
     ( integers ()
     ; boolNull ()
     ; oids ()
     ; strings ()
     ; structured ()
-    ; malformed () )
+    ; malformed ()
+    ; bounds ()
+    ; partialBits ()
+    ; setOrder ()
+    ; stringContents () )
 end
