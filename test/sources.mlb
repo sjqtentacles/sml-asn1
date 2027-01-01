@@ -4,5 +4,9 @@ $(SML_LIB)/basis/basis.mlb
 ../src/asn1.mlb
 harness.sml
 test_asn1.sml
+old_reference.sml
+compat_cases.sml
+test_compat.sml
+test_features.sml
 entry.sml
 main.sml

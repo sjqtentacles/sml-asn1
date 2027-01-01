@@ -3,6 +3,8 @@
 fun runAllSuites () =
   ( Harness.reset ()
   ; Asn1Tests.run ()
+  ; Asn1CompatTests.run ()
+  ; Asn1FeatureTests.run ()
   ; Harness.run () )
 
 fun main () =
